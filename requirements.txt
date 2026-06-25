@@ -1,0 +1,6 @@
+# MiniCode-Agent runs on the Python standard library by default.
+#
+# Optional vector-memory dependencies:
+# numpy>=1.24
+# onnxruntime>=1.16
+# tokenizers>=0.15

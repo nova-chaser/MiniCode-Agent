@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "minicode-agent"
+version = "0.1.0"
+description = "A local AI coding agent runtime with tool scheduling, permissions, memory, CodeGraph, sandboxing, and rollback."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [
+  { name = "nova-chaser" }
+]
+keywords = ["coding-agent", "llm", "cli", "agent-runtime", "codegraph"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development",
+]
+dependencies = []
+
+[project.optional-dependencies]
+vector = [
+  "numpy>=1.24",
+  "onnxruntime>=1.16",
+  "tokenizers>=0.15",
+]
+dev = [
+  "pytest>=8",
+  "ruff>=0.5",
+]
+
+[project.scripts]
+minicode = "minicode_lite.main:main"
+
+[project.urls]
+Homepage = "https://github.com/nova-chaser/MiniCode-Agent"
+Repository = "https://github.com/nova-chaser/MiniCode-Agent.git"
+
+[tool.setuptools]
+package-dir = { "minicode_lite" = "." }
+packages = [
+  "minicode_lite",
+  "minicode_lite.compact",
+  "minicode_lite.control_plane",
+  "minicode_lite.healing",
+  "minicode_lite.intelligence",
+  "minicode_lite.mcp",
+  "minicode_lite.memory",
+  "minicode_lite.model",
+  "minicode_lite.tools",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
