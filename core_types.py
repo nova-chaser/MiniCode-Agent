@@ -127,3 +127,23 @@ class MemoryEntry:
     timestamp: float     # Unix 时间戳
     author: str = ""
     relevance: float = 0.0  # 搜索相关性分数（0.0 ~ 1.0，越高越相关）
+
+
+# === ReAct 追踪类型 ===
+
+@dataclass
+class ReactStep:
+    """ReAct 循环中的单步记录 — Think → Act → Observe。
+
+    每个 step 记录模型在做什么、为什么这样做、结果是什么。
+    这些记录用于：
+      - CLI 实时展示推理链
+      - Session 回放时还原 Agent 决策过程
+      - 调试时定位"模型哪一步想错了"
+    """
+    step: int                           # 步序号（从 1 开始）
+    thinking: str = ""                  # 模型的推理文本（纯思考，不含工具调用）
+    tool_calls: list[ToolCall] | None = None  # 本步发出的工具调用
+    observations: list[str] | None = None     # 工具返回的观察结果
+    error_count: int = 0                # 本步失败的工具数
+    duration_ms: float = 0.0            # 本步耗时（毫秒）

@@ -2,10 +2,15 @@
 MiniCode-Lite Agent 主循环
 
 整体架构：
-  main.py (CLI) → run_agent() → [LLM调用 ⇄ 工具执行] → 返回结果
+  main.py (CLI) → run_agent() → [Think ⇄ Act ⇄ Observe] → 返回结果
 
-一次 run_agent() 调用 = 一次完整的"用户输入 → 最终回复"，中间可能经历多轮
-"模型发出工具调用 → 执行工具 → 模型收到结果继续思考" 的循环。
+一次 run_agent() 调用 = 一次完整的"用户输入 → 最终回复"。
+内部采用 ReAct (Reasoning + Acting) 三段式循环：
+  Think    — 模型输出推理文本，解释当前需要做什么、为什么
+  Act      — 基于推理发出工具调用（读文件、写文件、跑命令...）
+  Observe  — 执行工具，将格式化结果反馈给下一轮 Think
+
+可通过 MINICODE_REACT_ENABLED=0 环境变量回退到旧式单段循环。
 
 设计原则：
   - 零外部 LLM SDK 依赖（只用 urllib.request）
@@ -23,7 +28,7 @@ from typing import Any
 from .config import Config, detect_provider, is_enabled, load_config
 from .model import create_adapter
 from .model.base import ModelAdapter
-from .core_types import ModelResponse, ToolCall, ToolResult
+from .core_types import ModelResponse, ReactStep, ToolCall, ToolResult
 from .tools import ToolRegistry
 from .tools.scheduler import ToolScheduler
 from .memory import MemoryStore, MemoryInjector
@@ -239,18 +244,34 @@ def run_agent(user_input: str, session: Any = None) -> str:
     empty_retries = 0        # 连续空响应的重试计数
     classified_errors: list = []
 
-    # ════════════════════════════════════════════════════════════════
-    #  Agent 主循环
-    #  每轮迭代：压缩 → 调模型 → 解析响应 → (返回 | 执行工具 → 继续)
-    # ════════════════════════════════════════════════════════════════
+    # ── ReAct 模式开关 ──
+    # MINICODE_REACT_ENABLED=0 可回退到旧行为，不改动消息格式
+    react_enabled = is_enabled("MINICODE_REACT_ENABLED", True)
+    react_trace: list[ReactStep] = []
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  Agent 主循环 — ReAct 三段式：Think → Act → Observe
+    #
+    #  每轮迭代：
+    #    THINK    — LLM 输出推理文本（为什么这样做 / 还需要什么信息）
+    #    ACT      — 基于推理发出工具调用（或输出最终回答）
+    #    OBSERVE  — 执行工具，将结果格式化反馈给下一轮 THINK
+    #
+    #  feature flag: MINICODE_REACT_ENABLED=0 回退到旧式单段循环
+    # ════════════════════════════════════════════════════════════════════════
     while step < cfg.max_steps:
         step += 1
 
         # 进入步前检查：预算压缩 + PID 上下文水位检查
         messages = orch.step_start(messages)
 
+        # ─── THINK ──────────────────────────────────────────────────
+        # 调用 LLM：如果是 ReAct 模式，模型应输出 Thought: 文本
+        # （可能附带 tool_calls，也可能只是纯思考文本）
+        # ReAct + 流式：用 _make_react_stream_callback 实现打字机思考展示
         try:
-            response = _safe_call_llm(adapter, messages, tools_schema, cfg)
+            stream_cb = _make_react_stream_callback() if (react_enabled and cfg.stream) else None
+            response = _safe_call_llm(adapter, messages, tools_schema, cfg, on_text=stream_cb)
         except ConnectionError as e:
             msg = f"Network error: {e}"
             _save_interaction(store, user_input, msg)
@@ -260,12 +281,13 @@ def run_agent(user_input: str, session: Any = None) -> str:
             _save_interaction(store, user_input, msg)
             return _exit(msg)
 
-        # ── 情况 1：模型直接回复文本（对话结束）──
+        # 提取推理文本（DeepSeek reasoning_content 或 content 字段中的 Thought:）
+        thinking = _extract_thinking(response) if react_enabled else ""
+
+        # ─── 分支 A：模型返回最终文本（纯回答，无工具调用）───
         if response.type == "assistant":
             if response.content and response.content.strip():
-                # 将 assistant 回复写入消息历史（不然 session 只存了 user 没存 AI）
                 messages.append({"role": "assistant", "content": response.content})
-                # 步后检查：反馈 + 自愈 + 监督记录
                 cfg.max_steps = orch.step_end(
                     step, error_count, cfg.max_steps, messages,
                     classified_errors=classified_errors,
@@ -276,17 +298,17 @@ def run_agent(user_input: str, session: Any = None) -> str:
                     return _exit("")
                 return _exit(response.content)
 
-            # 模型返回空内容 — 可能是思考了但没有输出，重试最多 2 次
+            # 空内容 → nudge 重试
             empty_retries += 1
             if empty_retries <= 2:
-                # NudgeGenerator 根据错误分类生成针对性的重试提示
                 if classified_errors:
                     last = classified_errors[-1]
                     nudge = NudgeGenerator.generate(last, error_count)
                 else:
                     nudge = (
-                        "Continue with concrete tool calls or provide a final answer. "
-                        "Do not explain what you plan to do."
+                        "Continue with the ReAct format: "
+                        "Thought: <your reasoning> followed by Action: <tool call or final answer>. "
+                        "Based on the observations above, what is your next step?"
                     )
                 messages.append({"role": "user", "content": nudge})
                 continue
@@ -295,25 +317,56 @@ def run_agent(user_input: str, session: Any = None) -> str:
             _save_interaction(store, user_input, msg)
             return _exit(msg)
 
-        # ── 情况 2：模型发出工具调用 — 调度执行 ──
+        # ─── 分支 B：模型发出工具调用 ───
         if response.type == "tool_calls" and response.tool_calls:
             empty_retries = 0
 
-            # ToolScheduler：按能力标签分离并发/串行，权限审查前置
+            # ── ReAct 模式：展示 Thinking ──
+            if react_enabled:
+                if cfg.stream and thinking:
+                    # 思考已通过流式回调逐字展示，关闭思考框
+                    print("\n  ╰" + "─" * 54)
+                elif thinking:
+                    # 非流式：一次性展示完整思考
+                    _display_thinking(step, thinking)
+                _format_action_display(response.tool_calls)
+
+            # ── ACT：调度执行（权限审查 → 并发/串行分流 → 执行）──
             scheduler = ToolScheduler(registry, permission_reviewer=reviewer)
             results = scheduler.execute_all(response.tool_calls)
 
-            # 将 assistant 消息（含所有 tool_calls + DeepSeek 的 reasoning_content）
-            # 和所有 tool_result 消息按顺序加入对话历史
+            # ── OBSERVE：格式化结果并反馈 ──
             messages.append(_assistant_tool_msg(response))
+
+            observations: list[str] = []
+            step_errors = 0
 
             for tc, result in zip(response.tool_calls, results):
                 if not result.success:
                     error_count += 1
-                    # ErrorClassifier 用正则将错误归类到 6 种模式之一
+                    step_errors += 1
                     classified = ErrorClassifier.classify(result.output, tc.name)
                     classified_errors.append(classified)
+                obs_content = _tool_result_msg(tc.id, tc.name, result.output)["content"]
+                observations.append(obs_content)
                 messages.append(_tool_result_msg(tc.id, tc.name, result.output))
+
+                # ReAct 模式：展示每条观察结果
+                if react_enabled:
+                    display = _format_observation_display(
+                        tc.name, result.success, result.output
+                    )
+                    print(display)
+
+            # ── ReAct 模式：记录本步到追踪链 ──
+            if react_enabled:
+                react_trace.append(ReactStep(
+                    step=step,
+                    thinking=thinking,
+                    tool_calls=response.tool_calls,
+                    observations=observations,
+                    error_count=step_errors,
+                ))
 
             # ask_user 工具：暂停循环等待用户输入（人机交互的唯一入口）
             for result in results:
@@ -336,6 +389,10 @@ def run_agent(user_input: str, session: Any = None) -> str:
                 classified_errors=classified_errors,
             )
 
+            # ReAct 模式：步骤间打印分隔，清晰区分每轮 Think-Act-Observe
+            if react_enabled:
+                print()
+
     msg = f"Reached maximum steps ({cfg.max_steps})."
     _save_interaction(store, user_input, msg)
     return _exit(msg)
@@ -350,9 +407,22 @@ def _build_messages(
     """构建初始消息列表 — 系统提示 + 技能摘要 + 记忆上下文 + 用户输入"""
     system = (
         "You are MiniCode-Lite, a coding assistant. "
-        "Follow the user's instructions carefully. "
-        "When you need to perform an action, use the available tools. "
-        "When the task is complete, provide a final answer."
+        "Follow this ReAct (Reasoning + Acting) process for each step:\n"
+        "\n"
+        "1. Thought: Before taking any action, explain your reasoning — "
+        "what you know, what you need to find out, and why you're choosing "
+        "this approach.\n"
+        "2. Action: Based on your reasoning, either use a tool OR provide "
+        "your final answer.\n"
+        "3. Observation: The tool result will be provided. Use it to inform "
+        "your next thought.\n"
+        "\n"
+        "Always structure your response as:\n"
+        "Thought: <your step-by-step reasoning>\n"
+        "Action: <tool call or final answer>\n"
+        "\n"
+        "When the task is complete, provide your final answer after Thought: "
+        "without calling any tools."
     )
     if skills_prompt:
         system += "\n" + skills_prompt
@@ -369,6 +439,7 @@ def _safe_call_llm(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None,
     cfg: Config,
+    on_text: Any = None,
 ) -> ModelResponse:
     """调用 LLM 并将供应商格式统一为 ModelResponse。
 
@@ -376,9 +447,13 @@ def _safe_call_llm(
       1. 流式 vs 非流式
       2. Anthropic tool args 传 dict，OpenAI 传 JSON 字符串
       3. DeepSeek 思考模式的 reasoning_content 必须在后续请求中传回
+
+    on_text: 流式文本回调，默认 _stream_print。
+              ReAct 模式下传入 _make_react_stream_callback() 的返回值，
+              以展示带格式的实时思考过程。
     """
     if cfg.stream and hasattr(adapter, "chat_stream"):
-        raw = adapter.chat_stream(messages, tools, on_text=_stream_print)
+        raw = adapter.chat_stream(messages, tools, on_text=on_text or _stream_print)
     else:
         raw = adapter.chat(messages, tools)
 
@@ -424,6 +499,95 @@ def _stream_print(text: str) -> None:
     print(text, end="", flush=True)
 
 
+# ════════════════════════════════════════════════════════════════════════════
+# ReAct 辅助函数 — Think / Act / Observe 三段式循环
+# ════════════════════════════════════════════════════════════════════════════
+
+def _extract_thinking(response: ModelResponse) -> str:
+    """从模型响应中提取纯推理文本（不含工具调用内容）。
+
+    推理来源优先级：
+      1. DeepSeek reasoning_content — 最纯的思考链
+      2. 响应的 content 字段 — 模型明确输出的 Thought: 文本
+      3. 空字符串 — 模型没输出显式思考
+
+    Claude Code 做法：思考和行动是同一个响应中的独立 block。
+    MiniCode 适配：不同模型实现方式不同，统一用此函数提取。
+    """
+    if response.reasoning_content:
+        return response.reasoning_content.strip()
+    if response.content:
+        content = response.content.strip()
+        if content:
+            return content
+    return ""
+
+
+def _display_thinking(step: int, thinking: str, max_len: int = 600) -> None:
+    """在 CLI 中展示当前步骤的推理内容。
+
+    过长时截断，避免刷屏。用户可以通过 session 回放看到完整推理链。
+    """
+    if not thinking:
+        return
+    display = thinking if len(thinking) <= max_len else thinking[:max_len] + "..."
+    # 用缩进和视觉分隔符区分思考和其他输出
+    print(f"\n  ┌─ Thought ({step}) ──────────────────────────────")
+    for line in display.split("\n")[:20]:
+        print(f"  │ {line}")
+    print(f"  └────────────────────────────────────────────────")
+
+
+def _format_action_display(tool_calls: list[ToolCall]) -> None:
+    """展示即将执行的动作（工具调用摘要）。"""
+    for tc in tool_calls:
+        name = tc.name
+        args_summary = ", ".join(
+            f"{k}={repr(v)[:60]}" for k, v in tc.arguments.items()
+        )
+        print(f"  → {name}({args_summary})")
+
+
+def _format_observation_display(name: str, success: bool, output: str) -> str:
+    """格式化单个观察结果用于展示。成功/失败用不同前缀标记。"""
+    prefix = "✓" if success else "✗"
+    preview = output[:200].replace("\n", "\\n")
+    if len(output) > 200:
+        preview += "..."
+    return f"  {prefix} {name}: {preview}"
+
+
+def _make_react_stream_callback():
+    """创建一个 ReAct 感知的流式文本回调。
+
+    行为模拟 Claude Code 的 Thinking 区块：
+      - 首个 token 到达时打印思考框头部
+      - 后续 token 追加打印（打字机效果）
+      - 每步调用此函数获得全新闭包，保证每次思考独立
+
+    用法：
+      cb = _make_react_stream_callback()
+      adapter.chat_stream(messages, tools, on_text=cb)
+    """
+    state = {"started": False, "line_len": 0}
+
+    def on_text(text: str) -> None:
+        if not state["started"]:
+            print(f"\n  ╭─ Thinking ─".ljust(55, "─"))
+            print("  │ ", end="", flush=True)
+            state["started"] = True
+            state["line_len"] = 4
+        # 逐字输出，遇到换行时保持缩进对齐
+        for ch in text:
+            print(ch, end="", flush=True)
+            state["line_len"] += 1
+            if ch == "\n":
+                print("  │ ", end="", flush=True)
+                state["line_len"] = 4
+
+    return on_text
+
+
 def _assistant_tool_msg(response: ModelResponse) -> dict[str, Any]:
     """构建一条 assistant 消息，包含所有 tool_calls。
 
@@ -450,11 +614,15 @@ def _assistant_tool_msg(response: ModelResponse) -> dict[str, Any]:
 
 
 def _tool_result_msg(id: str, name: str, content: str) -> dict[str, Any]:
-    """构建 tool 角色消息，tool_call_id 关联到对应的 tool_call"""
+    """构建 tool 角色消息，用 Observation 标签包裹以维持 ReAct 循环。
+
+    Observation 标签帮助模型识别"这是上一步的结果，现在应该基于它继续推理"，
+    而不是把工具结果当成一段随意的文本。
+    """
     return {
         "role": "tool",
         "tool_call_id": id,
-        "content": content,
+        "content": f"[Observation from {name}]\n{content}",
         "name": name,
     }
 
